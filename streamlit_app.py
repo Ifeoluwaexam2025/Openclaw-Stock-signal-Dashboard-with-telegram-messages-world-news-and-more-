@@ -1900,6 +1900,15 @@ def main() -> None:
         st.info("Telegram credentials are loaded only from environment/.env and are not displayed in the UI.")
         st.metric("Telegram Status", "Configured" if configured else "Not configured")
 
+        alert_universe = tickers + [ticker for ticker in crypto_tickers if ticker not in tickers]
+        default_alert_index = alert_universe.index(selected_ticker) if selected_ticker in alert_universe else 0
+        alert_target = st.selectbox("Alert target asset", alert_universe, index=default_alert_index)
+        tailor_to_target = st.checkbox(
+            "Tailor scanner/report alerts to the selected target asset",
+            value=True,
+            help="When enabled, stock/crypto scanner alerts become a focused Telegram alert for the selected ticker instead of the whole watchlist.",
+        )
+
         alert_type = st.selectbox(
             "Telegram message type",
             [
@@ -1914,20 +1923,44 @@ def main() -> None:
             ],
         )
 
+        def build_target_asset_alert(target_ticker: str) -> str:
+            target_is_crypto = is_crypto_ticker(target_ticker)
+            target_period = crypto_period if target_is_crypto else period
+            target_interval = crypto_interval if target_is_crypto else interval
+            target_data = fetch_stock_data(target_ticker, target_period, target_interval)
+            if target_data.empty:
+                return f"No market data returned for {target_ticker}."
+            target_enriched = add_indicators(target_data, fast_ema, slow_ema, rsi_window, sma_short, sma_long, bollinger_window)
+            target_summary = summarize_signal(target_ticker, target_enriched)
+            target_news = crypto_news if target_is_crypto else fetch_yahoo_ticker_news(target_ticker)
+            target_ranked_news = enrich_news_items(target_news)
+            target_report = generate_analyst_report(target_summary, target_ranked_news, combined_market_news)
+            asset_label = "Crypto" if target_is_crypto else "Stock"
+            return f"{asset_label} alert for {target_ticker}\n\n" + format_single_signal_message(target_summary, target_report)
+
         def build_alert_message() -> str:
+            target_is_crypto = is_crypto_ticker(alert_target)
             if alert_type == "Stock scanner update":
+                if tailor_to_target and not target_is_crypto:
+                    return build_target_asset_alert(alert_target)
                 return format_scan_message(scan, "Daily stock analyst update")
             if alert_type == "Crypto scanner update":
+                if tailor_to_target and target_is_crypto:
+                    return build_target_asset_alert(alert_target)
                 return format_scan_message(crypto_scan, "Daily crypto analyst update") + "\n\n" + crypto_daily_report(crypto_scan, crypto_news)
             if alert_type == "Stock/business news only":
+                if tailor_to_target and not target_is_crypto:
+                    return format_news_message(f"Top news for {alert_target}", enrich_news_items(fetch_yahoo_ticker_news(alert_target)) + combined_market_news, limit=10)
                 return format_news_message("Top stock/business news", ticker_news_ranked + combined_market_news, limit=10)
             if alert_type == "Crypto news only":
-                return format_news_message("Top crypto news", crypto_news, limit=10)
+                return format_news_message(f"Top crypto news for {alert_target}" if target_is_crypto else "Top crypto news", crypto_news, limit=10)
             if alert_type == "Both stock and crypto news":
                 return format_news_message("Top stock/business news", ticker_news_ranked + combined_market_news, limit=6) + "\n\n" + format_news_message("Top crypto news", crypto_news, limit=6)
             if alert_type == "Selected asset analyst report":
-                return format_single_signal_message(summary, analyst_report)
+                return build_target_asset_alert(alert_target)
             if alert_type == "Selected crypto analyst report":
+                if target_is_crypto:
+                    return build_target_asset_alert(alert_target)
                 if crypto_summary:
                     return format_single_signal_message(crypto_summary, crypto_report or crypto_daily_report(crypto_scan, crypto_news))
                 return crypto_daily_report(crypto_scan, crypto_news)
