@@ -236,3 +236,62 @@ The bot is intentionally separate from Streamlit so dashboard reruns do not send
 Every Telegram user has an isolated watchlist keyed by `telegram_user_id`. The bot does not share one user's watchlist with another user.
 
 All reports include: "This is for research and educational purposes only. It is not financial advice."
+
+## Deployment: Dashboard, Telegram Bot, and Daily Reports
+
+The app now has three separated entry points:
+
+- `streamlit_app.py` — Streamlit dashboard web app.
+- `telegram_bot.py` — Telegram command bot for `/start`, `/stocks`, `/crypto`, `/signals`, `/report`, `/alerts`, `/settings`, etc.
+- `daily_report.py` — automated scheduled daily Telegram reports for all registered users.
+
+### Daily Report Runner
+
+Manual run:
+
+```bash
+cd /home/breakthrough/stock_signal_app
+source .venv/bin/activate
+TELEGRAM_BOT_TOKEN=*** python daily_report.py
+```
+
+`daily_report.py` will:
+
+- load all Telegram users from `stock_signal_app.db`
+- read each user's saved stock and crypto watchlists
+- run existing signal logic
+- generate stock signals, crypto signals, top risks, news summary, confidence scores, and disclaimer
+- send one report to each Telegram user
+- save each report in the `reports` table
+- continue to the next user if one user fails
+
+Required environment variable:
+
+```bash
+TELEGRAM_BOT_TOKEN=your_bot_token
+```
+
+Optional environment variables used by the broader dashboard logic:
+
+```bash
+OPENAI_API_KEY=...
+ALPHA_VANTAGE_API_KEY=...
+```
+
+### Render Deployment
+
+A starter `render.yaml` is included with:
+
+- Streamlit web service: `streamlit_app.py`
+- Telegram bot worker: `telegram_bot.py`
+- Daily cron job: `daily_report.py`
+
+Important SQLite note: Render services may use ephemeral filesystems depending on plan/configuration. For production persistence, attach a persistent disk where supported or migrate the database layer to managed Postgres. Do not hardcode secrets in `render.yaml`; set `TELEGRAM_BOT_TOKEN` and API keys in Render environment variables.
+
+The daily cron schedule in `render.yaml` is:
+
+```yaml
+schedule: "0 6 * * *"
+```
+
+That is 06:00 UTC daily. Adjust it in Render if you want a different report time.
