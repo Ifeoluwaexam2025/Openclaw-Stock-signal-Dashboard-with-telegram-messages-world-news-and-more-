@@ -205,3 +205,34 @@ This is a baseline strategy, not a final prediction engine. The next step is to 
 - `requirements.txt`: dependencies.
 - `.env.example`: Telegram configuration template.
 - `README.md`: this documentation.
+
+## Telegram Multi-User Bot Commands
+
+A separate Telegram bot runner is available in `telegram_bot.py`. It uses SQLite via `database.py` and stores data in `stock_signal_app.db`.
+
+Run manually:
+
+```bash
+cd /home/breakthrough/stock_signal_app
+source .venv/bin/activate
+TELEGRAM_BOT_TOKEN=your_token_here python telegram_bot.py
+```
+
+The bot is intentionally separate from Streamlit so dashboard reruns do not send repeated Telegram messages.
+
+### Supported Commands
+
+- `/start` — register/update Telegram user and show main inline menu.
+- `/help` — explain commands.
+- `/stocks` — add, remove, view, or analyze stock watchlist.
+- `/crypto` — add, remove, view, or analyze crypto watchlist. Symbols like `BTC` are saved internally as `BTC-USD`.
+- `/news` — choose business, world, stock market, crypto, influential figure, regulation, or AI/tech news.
+- `/signals` — show latest Buy/Hold/Sell signals for the user's saved stock and crypto watchlists.
+- `/watchlist` — show the user's saved stock and crypto watchlists.
+- `/report` — generate daily stock, daily crypto, or full market report.
+- `/alerts` — toggle alert preferences: Buy Signals, Sell Signals, High Risk News, Daily Morning Report, Crypto Volatility Alert.
+- `/settings` — update risk profile and prompt for timezone, currency, report time, or notification frequency.
+
+Every Telegram user has an isolated watchlist keyed by `telegram_user_id`. The bot does not share one user's watchlist with another user.
+
+All reports include: "This is for research and educational purposes only. It is not financial advice."

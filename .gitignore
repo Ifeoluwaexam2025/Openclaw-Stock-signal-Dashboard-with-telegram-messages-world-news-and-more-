@@ -3,3 +3,4 @@
 __pycache__/
 *.pyc
 .streamlit/
+stock_signal_app.db

@@ -4,3 +4,4 @@ pandas>=2.2
 numpy>=1.26
 plotly>=5.22
 requests>=2.32
+# Telegram bot uses direct Telegram Bot HTTP API through requests; no extra bot package required.
