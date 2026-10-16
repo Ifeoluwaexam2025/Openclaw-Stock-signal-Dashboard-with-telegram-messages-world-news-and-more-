@@ -2,6 +2,7 @@ import json
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from html import escape
 from typing import Optional
 from xml.etree import ElementTree
@@ -12,6 +13,30 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 import yfinance as yf
+
+from paper_trading import (
+    DEFAULT_STARTING_BALANCE,
+    PaperTradingError,
+    calculate_portfolio_value,
+    create_paper_account,
+    execute_paper_buy,
+    execute_paper_sell,
+    get_latest_price,
+    get_portfolio_snapshots,
+    get_positions,
+    get_transaction_history,
+    normalize_symbol,
+    record_portfolio_snapshot,
+    reset_paper_account,
+)
+from signal_performance import (
+    confidence_buckets,
+    create_signal_snapshot,
+    get_signal_history,
+    link_signal_to_transaction,
+    summarize_signal_performance,
+    update_pending_signal_performance,
+)
 
 
 st.set_page_config(page_title="Stock Signal Analyst Dashboard", layout="wide")
@@ -1436,24 +1461,32 @@ def render_sidebar_nav() -> str:
         """,
         unsafe_allow_html=True,
     )
+    nav_options = [
+        "Dashboard",
+        "Stocks",
+        "Crypto",
+        "Watchlists",
+        "Market Scanner",
+        "Signals",
+        "Portfolio",
+        "Trading",
+        "Backtesting",
+        "News & Insights",
+        "Calendar",
+        "Alerts",
+        "Reports",
+        "AI Chat",
+        "Settings",
+    ]
+    requested_page = st.session_state.pop("requested_page", None)
+    if requested_page in nav_options:
+        st.session_state["nav_page"] = requested_page
+    if st.session_state.get("nav_page") not in nav_options:
+        st.session_state["nav_page"] = "Dashboard"
     page = st.radio(
         "Navigation",
-        [
-            "Dashboard",
-            "Stocks",
-            "Crypto",
-            "Watchlists",
-            "Market Scanner",
-            "Signals",
-            "Portfolio",
-            "Backtesting",
-            "News & Insights",
-            "Calendar",
-            "Alerts",
-            "Reports",
-            "AI Chat",
-            "Settings",
-        ],
+        nav_options,
+        key="nav_page",
         label_visibility="collapsed",
     )
     st.markdown(
@@ -1603,6 +1636,17 @@ def render_dashboard_page(scan: pd.DataFrame, enriched: pd.DataFrame, summary: S
         st.plotly_chart(build_chart(enriched, summary.ticker), use_container_width=True)
     with right:
         render_signal_summary_card(summary)
+        st.caption("Paper Trading — Simulated Money")
+        if st.button("Paper Trade", use_container_width=True):
+            try:
+                asset_type = "crypto" if is_crypto_ticker(summary.ticker) else "stock"
+                quote, _, _ = get_latest_trade_quote(summary.ticker, asset_type)
+                st.session_state.paper_trade_symbol = summary.ticker
+                st.session_state.paper_trade_signal_snapshot = build_signal_snapshot_payload(summary, enriched, quote.price)
+                st.session_state.requested_page = "Trading"
+                st.rerun()
+            except PaperTradingError as exc:
+                st.warning(f"Cannot create paper trade yet: {exc}")
 
     c1, c2, c3, c4 = st.columns([1.3, 1.35, 1.15, 1.2])
     with c1:
@@ -1686,6 +1730,285 @@ def render_indicator_snapshot(summary: SignalSummary) -> None:
     )
 
 
+def get_latest_trade_quote(symbol: str, asset_type: str | None = None):
+    """Return the validated price quote used for paper-trade display and execution."""
+    normalized_symbol, normalized_type = normalize_symbol(symbol, asset_type)
+    quote = get_latest_price(normalized_symbol, fetch_stock_data)
+    return quote, normalized_symbol, normalized_type
+
+
+def _clean_optional_number(value):
+    return None if pd.isna(value) else float(value)
+
+
+def build_signal_snapshot_payload(summary: SignalSummary, enriched: pd.DataFrame, quote_price: Decimal | float | str | None = None) -> dict:
+    latest = enriched.iloc[-1] if enriched is not None and not enriched.empty else pd.Series(dtype="object")
+    return {
+        "symbol": summary.ticker,
+        "asset_type": "crypto" if is_crypto_ticker(summary.ticker) else "stock",
+        "signal_type": summary.latest_signal,
+        "signal_confidence": confidence_score(summary),
+        "signal_price": str(quote_price if quote_price is not None else summary.latest_close),
+        "technicals": {
+            "signal_reason": summary.latest_reason,
+            "forecast_direction": summary.forecast_direction,
+            "analyst_score": summary.analyst_score,
+            "rsi": _clean_optional_number(summary.rsi),
+            "macd": _clean_optional_number(summary.macd),
+            "macd_signal": _clean_optional_number(summary.macd_signal),
+            "macd_histogram": _clean_optional_number(latest.get("Macd Histogram")),
+            "sma_short": _clean_optional_number(summary.sma_short),
+            "sma_long": _clean_optional_number(summary.sma_long),
+            "bollinger_upper": _clean_optional_number(summary.bollinger_upper),
+            "bollinger_middle": _clean_optional_number(summary.bollinger_middle),
+            "bollinger_lower": _clean_optional_number(summary.bollinger_lower),
+            "atr": _clean_optional_number(latest.get("Atr")),
+            "atr_pct": _clean_optional_number(latest.get("Atr Pct")),
+            "adx": _clean_optional_number(latest.get("Adx")),
+        },
+    }
+
+
+def render_signal_performance_section(paper_user_id: str) -> None:
+    st.markdown("#### SIGNAL PERFORMANCE")
+    st.caption("Historical paper-trading and signal performance do not guarantee future results. For educational purposes only; not financial advice.")
+    try:
+        update_pending_signal_performance(paper_user_id, fetch_stock_data, limit=25)
+    except Exception as exc:
+        st.warning(f"Could not refresh pending signal evaluations: {exc}")
+
+    horizon = st.selectbox("Evaluation horizon", [1, 3, 7, 14, 30], index=2, format_func=lambda x: f"{x} Day{'s' if x != 1 else ''}")
+    f1, f2, f3 = st.columns(3)
+    with f1:
+        symbol_filter = st.text_input("Signal symbol", value="", key="signal_perf_symbol")
+    with f2:
+        asset_filter = st.selectbox("Signal asset type", ["ALL", "stock", "crypto"], key="signal_perf_asset")
+    with f3:
+        signal_filter = st.selectbox("Signal type", ["ALL", "BUY", "SELL", "HOLD"], key="signal_perf_type")
+
+    summary_perf = summarize_signal_performance(paper_user_id, horizon, symbol_filter or None, asset_filter)
+    records = summary_perf["records"]
+    if signal_filter != "ALL":
+        records = [r for r in records if r["signal_type"] == signal_filter]
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Signals Evaluated", len(records))
+    m2.metric("BUY Signals", sum(1 for r in records if r["signal_type"] == "BUY"))
+    m3.metric("SELL Signals", sum(1 for r in records if r["signal_type"] == "SELL"))
+    avg_return = sum((float(r["return_percentage"]) for r in records), 0.0) / len(records) if records else 0.0
+    m4.metric("Average Return After Signal", f"{avg_return:+.2f}%")
+    directional = [r for r in records if r["direction_success"] is not None]
+    success_rate = None if not directional else sum(int(r["direction_success"]) for r in directional) / len(directional) * 100
+    m5.metric("Signal Direction Success Rate", "N/A" if success_rate is None else f"{success_rate:.1f}%")
+
+    st.markdown(f"##### {horizon}-Day Signal Performance by Type")
+    st.dataframe(pd.DataFrame(summary_perf["by_type"]), use_container_width=True, hide_index=True)
+
+    if records:
+        chart_df = pd.DataFrame(records)
+        chart_df["created_at"] = pd.to_datetime(chart_df["created_at"])
+        st.bar_chart(chart_df.groupby("signal_type")["return_percentage"].mean())
+        confidence_rows = confidence_buckets(paper_user_id, horizon)
+        if any(row["Signals"] for row in confidence_rows):
+            st.markdown("##### Confidence Calibration")
+            st.dataframe(pd.DataFrame(confidence_rows), use_container_width=True, hide_index=True)
+    else:
+        st.info("No evaluated signals for this filter/horizon yet. Recent signals remain pending until enough future market data exists.")
+
+    st.markdown("##### Signal History")
+    history = get_signal_history(paper_user_id, symbol_filter or None, asset_filter, signal_filter, None)
+    if history:
+        display_cols = [
+            "created_at", "symbol", "asset_type", "signal_type", "signal_confidence", "signal_price",
+            "return_1d", "return_7d", "return_30d", "direction_success_7d", "linked_transaction_id",
+        ]
+        st.dataframe(pd.DataFrame(history)[display_cols], use_container_width=True, hide_index=True)
+    else:
+        st.info("No signal snapshots found yet. Use Create Paper Trade from an analysis signal, then confirm a simulated order.")
+
+
+def render_paper_trading_page(
+    paper_user_id: str,
+    tickers: list[str],
+    crypto_tickers: list[str],
+    selected_ticker: str,
+    summary: SignalSummary,
+    enriched: pd.DataFrame,
+) -> None:
+    st.markdown("### TRADING")
+    st.markdown("#### Paper Trading — Simulated Funds")
+    st.caption("Practice buying and selling stocks and cryptocurrencies using virtual money. No real trades are executed.")
+    st.caption("This simulator is for educational purposes only. Trades use virtual funds and do not constitute financial advice or real market transactions.")
+
+    create_paper_account(paper_user_id, DEFAULT_STARTING_BALANCE)
+    portfolio = calculate_portfolio_value(paper_user_id, fetch_stock_data)
+    record_portfolio_snapshot(paper_user_id, portfolio)
+
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    c1.metric("Virtual Cash", f"${portfolio['cash']:,.2f}")
+    c2.metric("Invested Value", f"${portfolio['invested_value']:,.2f}")
+    c3.metric("Portfolio Value", f"${portfolio['total_value']:,.2f}")
+    c4.metric("Total Return", f"{portfolio['total_return_pct']:+.2f}%", f"${portfolio['total_return']:,.2f}")
+    c5.metric("Realized P/L", f"${portfolio['realized_profit_loss']:,.2f}")
+    c6.metric("Unrealized P/L", f"${portfolio['unrealized_profit_loss']:,.2f}")
+
+    for warning in portfolio["price_warnings"]:
+        st.warning(warning)
+
+    tabs = st.tabs(["Overview", "Trade", "Portfolio", "History", "Performance", "Signal Performance", "Reset"])
+
+    with tabs[0]:
+        st.markdown("#### Account Overview")
+        account = portfolio["account"]
+        st.write(f"Account created: **{account.get('created_at', 'n/a')}**")
+        st.write(f"Starting balance: **${portfolio['starting_balance']:,.2f}**")
+        st.markdown("#### Selected from Analysis")
+        analysis_asset_type = "crypto" if is_crypto_ticker(summary.ticker) else "stock"
+        try:
+            analysis_quote, analysis_symbol, _ = get_latest_trade_quote(summary.ticker, analysis_asset_type)
+            analysis_price_text = f"${analysis_quote.price:,.2f}"
+            analysis_price_help = f"{analysis_quote.note} Timestamp: {analysis_quote.timestamp}"
+        except PaperTradingError:
+            analysis_symbol = summary.ticker
+            analysis_price_text = None
+            analysis_price_help = "Latest market price is currently unavailable."
+        st.write(f"**{analysis_symbol}**")
+        st.write(f"Signal: **{summary.latest_signal}**")
+        st.write(f"Confidence: **{confidence_score(summary)}%**")
+        if analysis_price_text:
+            st.write(f"Current Price: **{analysis_price_text}**")
+            st.caption(analysis_price_help)
+        else:
+            st.warning("Latest market price is currently unavailable.")
+        if st.button(f"Create Paper Trade for {summary.ticker}", use_container_width=True):
+            st.session_state.paper_trade_symbol = summary.ticker
+            if analysis_price_text:
+                st.session_state.paper_trade_signal_snapshot = build_signal_snapshot_payload(summary, enriched, analysis_quote.price)
+            st.success(f"Loaded {summary.ticker} into the Trade tab. Open the Trade tab to confirm any simulated order.")
+
+    with tabs[1]:
+        st.markdown("#### Trade Ticket")
+        universe = tickers + [ticker for ticker in crypto_tickers if ticker not in tickers]
+        default_symbol = st.session_state.get("paper_trade_symbol", selected_ticker)
+        if default_symbol not in universe:
+            universe = [default_symbol] + universe
+        trade_symbol = st.selectbox("Symbol", universe, index=universe.index(default_symbol), key="paper_symbol_select")
+        guessed_type = "crypto" if is_crypto_ticker(trade_symbol) else "stock"
+        asset_type = st.selectbox("Asset type", ["stock", "crypto"], index=1 if guessed_type == "crypto" else 0)
+        side = st.radio("Transaction", ["BUY", "SELL"], horizontal=True)
+        signal_payload = st.session_state.get("paper_trade_signal_snapshot")
+        if signal_payload and signal_payload.get("symbol") == trade_symbol:
+            st.info(
+                f"Application Signal: {signal_payload['signal_type']} | "
+                f"Confidence: {signal_payload.get('signal_confidence', 'N/A')}% | "
+                f"Signal Price: ${Decimal(str(signal_payload['signal_price'])):,.2f}"
+            )
+        else:
+            signal_payload = None
+            st.caption("Trade Source: MANUAL")
+        qty = st.number_input("Quantity", min_value=0.0, value=1.0, step=1.0 if asset_type == "stock" else 0.01, format="%.8f")
+        quote = None
+        normalized_symbol = trade_symbol
+        normalized_type = asset_type
+        try:
+            quote, normalized_symbol, normalized_type = get_latest_trade_quote(trade_symbol, asset_type)
+            estimated_value = quote.price * Decimal(str(qty))
+            st.info(f"Latest available price for {normalized_symbol}: ${quote.price:,.2f}. {quote.note} Timestamp: {quote.timestamp}")
+            st.write(f"Estimated order value: **${estimated_value:,.2f}**")
+        except PaperTradingError as exc:
+            st.warning(f"Latest market price is currently unavailable. {exc}")
+        except Exception as exc:
+            st.error(f"Could not retrieve trade price: {exc}")
+
+        can_submit_trade = quote is not None and qty > 0
+        if st.button(f"Confirm simulated {side}", type="primary", use_container_width=True, disabled=not can_submit_trade):
+            try:
+                refreshed_quote, normalized_symbol, normalized_type = get_latest_trade_quote(trade_symbol, asset_type)
+                snapshot_id = None
+                trade_source = "MANUAL"
+                if signal_payload and signal_payload.get("symbol") == trade_symbol:
+                    snapshot_id = create_signal_snapshot(
+                        paper_user_id,
+                        normalized_symbol,
+                        normalized_type,
+                        signal_payload["signal_type"],
+                        signal_payload.get("signal_price") or refreshed_quote.price,
+                        signal_payload.get("signal_confidence"),
+                        signal_payload.get("technicals", {}),
+                    )
+                    trade_source = "SIGNAL"
+                if side == "BUY":
+                    result = execute_paper_buy(paper_user_id, normalized_symbol, normalized_type, qty, refreshed_quote.price, snapshot_id, trade_source)
+                    st.success(f"BUY confirmed: {result['quantity']} {result['symbol']} @ ${result['price']} | Cost ${result['total_value']}")
+                else:
+                    result = execute_paper_sell(paper_user_id, normalized_symbol, normalized_type, qty, refreshed_quote.price, snapshot_id, trade_source)
+                    st.success(f"SELL confirmed: {result['quantity']} {result['symbol']} @ ${result['price']} | Proceeds ${result['total_value']} | Realized P/L ${result['realized_profit_loss']}")
+                if snapshot_id:
+                    link_signal_to_transaction(snapshot_id, result["id"])
+                    st.session_state.pop("paper_trade_signal_snapshot", None)
+                st.rerun()
+            except PaperTradingError as exc:
+                st.warning(str(exc))
+            except Exception as exc:
+                st.error(f"Could not execute simulated trade: {exc}")
+
+    with tabs[2]:
+        st.markdown("#### Open Positions")
+        positions_df = pd.DataFrame(portfolio["positions"])
+        if positions_df.empty:
+            st.info("No open paper positions yet.")
+        else:
+            st.dataframe(positions_df, use_container_width=True, hide_index=True)
+
+    with tabs[3]:
+        st.markdown("#### Transaction History")
+        h1, h2, h3 = st.columns(3)
+        with h1:
+            symbol_filter = st.text_input("Filter by symbol", value="")
+        with h2:
+            type_filter = st.selectbox("BUY/SELL", ["ALL", "BUY", "SELL"])
+        with h3:
+            asset_filter = st.selectbox("Asset type filter", ["ALL", "stock", "crypto"])
+        history = get_transaction_history(paper_user_id, symbol_filter or None, type_filter, asset_filter)
+        if history:
+            st.dataframe(pd.DataFrame(history), use_container_width=True, hide_index=True)
+        else:
+            st.info("No transactions match the selected filters.")
+
+    with tabs[4]:
+        st.markdown("#### Portfolio Performance")
+        st.write(f"Starting balance: **${portfolio['starting_balance']:,.2f}**")
+        st.write(f"Current portfolio value: **${portfolio['total_value']:,.2f}**")
+        st.write(f"Absolute gain/loss: **${portfolio['total_return']:,.2f}**")
+        st.write(f"Percentage return: **{portfolio['total_return_pct']:+.2f}%**")
+        snapshots = get_portfolio_snapshots(paper_user_id)
+        if len(snapshots) >= 2:
+            snap_df = pd.DataFrame(snapshots)
+            snap_df["timestamp"] = pd.to_datetime(snap_df["timestamp"])
+            snap_df["total_value"] = pd.to_numeric(snap_df["total_value"])
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=snap_df["timestamp"], y=snap_df["total_value"], mode="lines+markers", name="Portfolio Value"))
+            fig.update_layout(height=320, margin=dict(l=10, r=10, t=30, b=10), yaxis_title="Value ($)")
+            st.plotly_chart(fig, use_container_width=True)
+        else:
+            st.info("Performance chart will appear after multiple snapshots are recorded.")
+
+    with tabs[5]:
+        render_signal_performance_section(paper_user_id)
+
+    with tabs[6]:
+        st.markdown("#### Reset Paper Portfolio")
+        new_balance = st.number_input("Reset starting balance", min_value=1_000.0, value=float(DEFAULT_STARTING_BALANCE), step=1_000.0)
+        confirmation = st.text_input("Type RESET PAPER PORTFOLIO to confirm")
+        if st.button("Reset simulated account", type="secondary", use_container_width=True):
+            if confirmation == "RESET PAPER PORTFOLIO":
+                reset_paper_account(paper_user_id, new_balance)
+                st.success("Paper portfolio reset. Watchlists, alerts, settings, and Telegram configuration were not changed.")
+                st.rerun()
+            else:
+                st.warning("Reset cancelled. Confirmation text did not match.")
+
+
 def main() -> None:
     load_env_file()
     apply_ui_design()
@@ -1705,6 +2028,12 @@ def main() -> None:
             sma_short = st.slider("Short SMA", min_value=10, max_value=100, value=20)
             sma_long = st.slider("Long SMA", min_value=30, max_value=250, value=50)
             bollinger_window = st.slider("Bollinger Window", min_value=10, max_value=60, value=20)
+        with st.expander("Paper trading user", expanded=False):
+            paper_user_id = st.text_input(
+                "Paper account user ID",
+                value=os.getenv("PAPER_TRADING_USER_ID", "local-demo-user"),
+                help="Used only for simulated portfolio persistence. Telegram users still use their Telegram IDs.",
+            ).strip() or "local-demo-user"
 
     alpha_vantage_key = os.getenv("ALPHA_VANTAGE_API_KEY", "")
     telegram_token = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -1847,6 +2176,9 @@ def main() -> None:
         for rec in profile["recommendations"]:
             st.info(rec)
         st.caption("Research-only portfolio analyzer. It does not connect to a broker or place trades.")
+
+    elif page == "Trading":
+        render_paper_trading_page(paper_user_id, tickers, crypto_tickers, selected_ticker, summary, enriched)
 
     elif page == "Backtesting":
         st.markdown("### Backtesting & Historical Accuracy")

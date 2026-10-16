@@ -28,6 +28,8 @@ from database import (
     set_alert_preference,
     update_user_setting,
 )
+from paper_trading import calculate_portfolio_value, get_transaction_history
+from signal_performance import summarize_signal_performance, get_signal_history, update_pending_signal_performance
 from streamlit_app import (
     add_indicators,
     crypto_daily_report,
@@ -160,7 +162,10 @@ def handle_help(message: dict[str, Any]) -> None:
         "/watchlist - Show your saved watchlists\n"
         "/report - Generate stock, crypto, or full report\n"
         "/alerts - Configure alert preferences\n"
-        "/settings - User timezone, currency, risk profile, report time, and frequency\n\n"
+        "/settings - User timezone, currency, risk profile, report time, and frequency\n"
+        "/signalstats - Read-only 7-day signal performance\n"
+        "/performance - Read-only 7-day signal performance\n"
+        "/signals SYMBOL - Latest signal snapshots for a symbol\n\n"
         f"{DISCLAIMER}",
     )
 
@@ -323,6 +328,99 @@ def generate_report_for_user(user_id: str, report_type: str) -> str:
     return content
 
 
+def handle_signal_performance_command(message: dict[str, Any], command: str, args: list[str]) -> None:
+    user_id = ensure_user_from_message(message)
+    chat_id = message["chat"]["id"]
+    try:
+        update_pending_signal_performance(user_id, fetch_stock_data, limit=10)
+    except Exception:
+        pass
+    if command == "/signals" and args:
+        symbol = args[0].upper()
+        rows = get_signal_history(user_id, symbol=symbol, limit=10)
+        if not rows:
+            send_message(chat_id, f"No signal snapshots found for {symbol}.")
+            return
+        lines = [f"Latest Signal Snapshots — {symbol}"]
+        for row in rows:
+            linked = "linked" if row.get("linked_transaction_id") else "unlinked"
+            lines.append(
+                f"{row['created_at']} — {row['signal_type']} @ ${row['signal_price']} "
+                f"conf {row.get('signal_confidence', 'N/A')}% | 7D {row.get('return_7d', 'pending')} | {linked}"
+            )
+        send_message(chat_id, "\n".join(lines))
+        return
+
+    stats = summarize_signal_performance(user_id, horizon=7)
+    rate = "N/A" if stats["direction_success_rate"] is None else f"{stats['direction_success_rate']:.1f}%"
+    content = (
+        "Signal Performance — 7 Days\n"
+        "Historical paper-trading and signal performance do not guarantee future results.\n\n"
+        f"Evaluated: {stats['signals_evaluated']}\n"
+        f"Direction Success: {rate}\n"
+        f"Average Post-Signal Return: {stats['average_return_pct']:+.2f}%\n"
+        f"BUY: {stats['buy_signals']} signals\n"
+        f"SELL: {stats['sell_signals']} signals\n"
+        f"HOLD: {stats['hold_signals']} signals\n\n"
+        "Read-only. No real or Telegram trades are placed."
+    )
+    send_message(chat_id, content)
+
+
+def handle_paper_portfolio_command(message: dict[str, Any], command: str) -> None:
+    user_id = ensure_user_from_message(message)
+    chat_id = message["chat"]["id"]
+    try:
+        portfolio = calculate_portfolio_value(user_id, fetch_stock_data)
+    except Exception as exc:
+        send_message(chat_id, f"Could not load paper portfolio: {exc}")
+        return
+
+    if command in {"/portfolio", "/balance"}:
+        content = (
+            "PAPER TRADING — SIMULATED MONEY\n"
+            "Read-only Telegram portfolio summary.\n\n"
+            f"Value: ${portfolio['total_value']:,.2f}\n"
+            f"Cash: ${portfolio['cash']:,.2f}\n"
+            f"Invested: ${portfolio['invested_value']:,.2f}\n"
+            f"Realized P/L: ${portfolio['realized_profit_loss']:,.2f}\n"
+            f"Unrealized P/L: ${portfolio['unrealized_profit_loss']:,.2f}\n"
+            f"Total P/L: ${portfolio['total_return']:,.2f} ({portfolio['total_return_pct']:+.2f}%)\n\n"
+            "Educational simulator only. No real trades are placed."
+        )
+        send_message(chat_id, content)
+        return
+
+    if command == "/positions":
+        positions = portfolio["positions"]
+        if not positions:
+            send_message(chat_id, "No open paper positions yet.")
+            return
+        lines = ["Open Paper Positions"]
+        for row in positions[:20]:
+            lines.append(
+                f"{row['Symbol']} ({row['Asset Type']}): {row['Quantity']} @ avg ${row['Average Cost']:,.2f} | "
+                f"price ${row['Current Price']:,.2f} | value ${row['Market Value']:,.2f} | P/L ${row['Unrealized P/L']:,.2f} ({row['Return %']:+.2f}%)"
+            )
+        send_message(chat_id, "\n".join(lines))
+        return
+
+    if command == "/trades":
+        trades = get_transaction_history(user_id, limit=15)
+        if not trades:
+            send_message(chat_id, "No paper trades yet.")
+            return
+        lines = ["Latest Paper Trades"]
+        for trade in trades:
+            pl = trade.get("realized_profit_loss")
+            pl_text = f" | Realized P/L ${pl}" if pl not in {None, ""} else ""
+            lines.append(
+                f"{trade['timestamp']} — {trade['transaction_type']} {trade['quantity']} {trade['symbol']} "
+                f"@ ${trade['execution_price']} = ${trade['total_value']}{pl_text}"
+            )
+        send_message(chat_id, "\n".join(lines))
+
+
 def handle_text_state(message: dict[str, Any], user_id: str, text: str) -> bool:
     state = USER_STATES.get(user_id)
     if not state:
@@ -359,7 +457,9 @@ def handle_message(message: dict[str, Any]) -> None:
     if handle_text_state(message, user_id, text):
         return
 
-    command = text.split()[0].lower()
+    parts = text.split()
+    command = parts[0].lower()
+    args = parts[1:]
     if command == "/start":
         handle_start(message)
     elif command == "/help":
@@ -370,6 +470,8 @@ def handle_message(message: dict[str, Any]) -> None:
         handle_crypto(message)
     elif command == "/news":
         handle_news(message)
+    elif command == "/signals" and args:
+        handle_signal_performance_command(message, command, args)
     elif command == "/signals":
         handle_signals(message)
     elif command == "/watchlist":
@@ -380,6 +482,10 @@ def handle_message(message: dict[str, Any]) -> None:
         handle_alerts(message)
     elif command == "/settings":
         handle_settings(message)
+    elif command in {"/portfolio", "/balance", "/positions", "/trades"}:
+        handle_paper_portfolio_command(message, command)
+    elif command in {"/signalstats", "/performance"}:
+        handle_signal_performance_command(message, command, args)
     else:
         send_message(message["chat"]["id"], "I didn't understand that yet. Use /help to see commands.")
 

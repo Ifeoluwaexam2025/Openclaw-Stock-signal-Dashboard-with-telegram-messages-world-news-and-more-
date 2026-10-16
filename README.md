@@ -295,3 +295,86 @@ schedule: "0 6 * * *"
 ```
 
 That is 06:00 UTC daily. Adjust it in Render if you want a different report time.
+
+## Paper Trading / Portfolio Simulator
+
+The dashboard includes a simulated-money paper trading page:
+
+- Open Streamlit and choose **Trading** in the sidebar.
+- The default virtual starting balance is `$100,000`.
+- Use the **Trade** tab to manually confirm simulated BUY/SELL orders.
+- Positions, cash, transactions, realized P/L, snapshots, and reset state are persisted in SQLite.
+- No brokerage connection exists and no real orders are placed.
+
+Safety label shown in the UI:
+
+```text
+PAPER TRADING — SIMULATED MONEY
+This simulator is for educational purposes only. Trades use virtual funds and do not constitute financial advice or real market transactions.
+```
+
+Paper trading uses the existing Yahoo Finance/yfinance data layer through `fetch_stock_data()`. If a current price is unavailable, the UI explains the issue instead of silently using zero.
+
+### Paper Trading Telegram Commands
+
+Read-only Telegram commands are available:
+
+```text
+/portfolio
+/balance
+/positions
+/trades
+```
+
+Telegram does not support BUY or SELL commands. Trades must be explicitly confirmed in the web dashboard.
+
+### Paper Trading Tests
+
+```bash
+cd /home/breakthrough/stock_signal_app
+source .venv/bin/activate
+python3 -m unittest tests.test_paper_trading -v
+```
+
+## Signal → Paper Trade → Performance Tracking
+
+The Trading page includes a **Signal Performance** section that measures how application-generated BUY/SELL/HOLD recommendations behaved after they were captured.
+
+Flow:
+
+1. The analysis dashboard generates a signal from the existing technical indicators.
+2. Click **Paper Trade** to prefill the Trading page.
+3. The user still chooses quantity and confirms a simulated BUY/SELL manually.
+4. If confirmed from a signal, the app stores a point-in-time signal snapshot and links it to the paper transaction.
+5. Later, signal performance is evaluated separately from portfolio P/L.
+
+Tracked horizons:
+
+- 1 day
+- 3 days
+- 7 days
+- 14 days
+- 30 days
+
+Evaluation method:
+
+- Signal snapshots store only information available at signal/trade time.
+- Future return uses the first available close on or after the target horizon date.
+- This handles weekends and market holidays by using the next available trading row for stocks.
+- Crypto uses the same existing Yahoo Finance data layer and can evaluate continuously available daily rows.
+- BUY direction success means return after the horizon is positive.
+- SELL direction success means return after the horizon is negative.
+- HOLD signals report subsequent movement but are not counted as direction success/failure.
+- Pending horizons are not counted until enough future price data exists.
+
+Signal performance is intentionally separate from paper portfolio performance. Portfolio metrics answer: “How did my simulated trades perform?” Signal metrics answer: “How did the app’s recommendations perform after they were generated?”
+
+Read-only Telegram commands:
+
+```text
+/signalstats
+/performance
+/signals AAPL
+```
+
+Historical paper-trading and signal performance do not guarantee future results. For educational purposes only; not financial advice.
